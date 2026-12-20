@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -358,4 +360,202 @@ func addWhamWindowHeaders(headers http.Header, prefix string, win *codexWhamUsag
 	if win.ResetAt != nil && *win.ResetAt > 0 {
 		headers.Set(prefix+"Reset-At", strconv.FormatInt(*win.ResetAt, 10))
 	}
+}
+
+type usageHubAuthFile struct {
+	ID        string `json:"id"`
+	AuthIndex string `json:"auth_index"`
+	Provider  string `json:"provider"`
+	Disabled  bool   `json:"disabled"`
+}
+
+type usageHubModel struct {
+	ID string `json:"id"`
+}
+
+type usageHubAPICallRequest struct {
+	AuthIndex string `json:"auth_index"`
+	Method    string `json:"method"`
+	URL       string `json:"url"`
+}
+
+type usageHubAPICallResponse struct {
+	StatusCode int    `json:"status_code"`
+	Body       string `json:"body"`
+}
+
+type usageHubCodexAccount struct {
+	id        string
+	authIndex string
+	auth      *coreauth.Auth
+}
+
+func (s *Server) usageHubCodexAccounts() []usageHubCodexAccount {
+	if s == nil || s.handlers == nil || s.handlers.AuthManager == nil {
+		return nil
+	}
+	codexAuths := activeCodexAuths(s.handlers.AuthManager.List())
+	out := make([]usageHubCodexAccount, 0, len(codexAuths))
+	for i, auth := range codexAuths {
+		id := "Codex"
+		authIndex := "codex"
+		if len(codexAuths) > 1 {
+			id = fmt.Sprintf("Codex %d", i+1)
+			authIndex = fmt.Sprintf("codex-%d", i+1)
+		}
+		out = append(out, usageHubCodexAccount{
+			id:        id,
+			authIndex: authIndex,
+			auth:      auth,
+		})
+	}
+	return out
+}
+
+// t3CodeUsageHubAuthFilesHandler serves a read-only, client-key-authenticated
+// CLIProxyAPI hub auth-files listing for T3 Code's "Add hub" usage source.
+// It exposes only synthetic Codex account identifiers with no PII.
+func (s *Server) t3CodeUsageHubAuthFilesHandler(c *gin.Context) {
+	accounts := s.usageHubCodexAccounts()
+	files := make([]usageHubAuthFile, 0, len(accounts))
+	for _, acct := range accounts {
+		files = append(files, usageHubAuthFile{
+			ID:        acct.id,
+			AuthIndex: acct.authIndex,
+			Provider:  "codex",
+			Disabled:  false,
+		})
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"files": files})
+}
+
+// t3CodeUsageHubAuthFileModelsHandler returns routed model IDs for a synthetic
+// hub account so T3 Code can associate models with the hub's quota pool.
+func (s *Server) t3CodeUsageHubAuthFileModelsHandler(c *gin.Context) {
+	name := strings.TrimSpace(c.Query("name"))
+	models := make([]usageHubModel, 0)
+	if name != "" {
+		for _, acct := range s.usageHubCodexAccounts() {
+			if acct.id != name && acct.authIndex != name {
+				continue
+			}
+			for _, m := range registry.GetGlobalRegistry().GetModelsForClient(acct.auth.ID) {
+				if id := strings.TrimSpace(m.ID); id != "" {
+					models = append(models, usageHubModel{ID: id})
+				}
+			}
+			break
+		}
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"models": models})
+}
+
+// t3CodeUsageHubAPICallHandler emulates the minimal subset of CLIProxyAPI's
+// management api-call endpoint that T3 Code's hub reader uses for Codex usage.
+// It never proxies arbitrary outbound requests, never exposes reset-credit
+// redemption, and scales reported percentages by the client key's usage ceilings.
+func (s *Server) t3CodeUsageHubAPICallHandler(c *gin.Context) {
+	var req usageHubAPICallRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid api-call payload"})
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(req.Method), http.MethodGet) {
+		c.JSON(http.StatusForbidden, gin.H{"error": "usage hub is read-only"})
+		return
+	}
+
+	var matched *usageHubCodexAccount
+	accounts := s.usageHubCodexAccounts()
+	for i := range accounts {
+		if accounts[i].authIndex == strings.TrimSpace(req.AuthIndex) {
+			matched = &accounts[i]
+			break
+		}
+	}
+	if matched == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "unknown hub account"})
+		return
+	}
+
+	parsedURL, err := url.Parse(strings.TrimSpace(req.URL))
+	if err != nil || !strings.EqualFold(parsedURL.Scheme, "https") || !strings.EqualFold(parsedURL.Host, "chatgpt.com") {
+		c.JSON(http.StatusForbidden, gin.H{"error": "unsupported usage hub target"})
+		return
+	}
+
+	c.Header("Cache-Control", "no-store")
+	switch strings.TrimSuffix(parsedURL.Path, "/") {
+	case "/backend-api/wham/rate-limit-reset-credits":
+		c.JSON(http.StatusOK, usageHubAPICallResponse{
+			StatusCode: http.StatusOK,
+			Body:       `{"credits":[]}`,
+		})
+		return
+	case "/backend-api/wham/usage":
+		now := time.Now().UTC()
+		fiveHourCeiling, weeklyCeiling := codexCeilingsFromGinContext(c)
+		quota := s.resolveCodexQuotaForUsageEndpoint(c.Request.Context(), matched.auth, now)
+		bodyBytes, marshalErr := buildUsageHubWhamBody(quota, fiveHourCeiling, weeklyCeiling, now)
+		if marshalErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode usage snapshot"})
+			return
+		}
+		c.JSON(http.StatusOK, usageHubAPICallResponse{
+			StatusCode: http.StatusOK,
+			Body:       string(bodyBytes),
+		})
+		return
+	default:
+		c.JSON(http.StatusForbidden, gin.H{"error": "unsupported usage hub target"})
+		return
+	}
+}
+
+func buildUsageHubWhamBody(quota coreauth.QuotaState, fiveHourCeiling, weeklyCeiling float64, now time.Time) ([]byte, error) {
+	type whamWindow struct {
+		UsedPercent        float64 `json:"used_percent"`
+		ResetAt            *int64  `json:"reset_at,omitempty"`
+		LimitWindowSeconds int64   `json:"limit_window_seconds"`
+	}
+	type whamRateLimit struct {
+		PrimaryWindow   *whamWindow `json:"primary_window,omitempty"`
+		SecondaryWindow *whamWindow `json:"secondary_window,omitempty"`
+	}
+	type whamBody struct {
+		PlanType  string         `json:"plan_type,omitempty"`
+		RateLimit *whamRateLimit `json:"rate_limit"`
+	}
+
+	makeWindow := func(windowMinutes int, ceiling float64) *whamWindow {
+		status, ok := coreauth.CodexQuotaWindowStatus(quota, windowMinutes, now)
+		if !ok {
+			return nil
+		}
+		win := &whamWindow{
+			UsedPercent:        scaleCodexUsedPercent(status.UsedPercent, ceiling),
+			LimitWindowSeconds: int64(windowMinutes * 60),
+		}
+		if status.HasReset && status.ResetsAt.After(now) {
+			ts := status.ResetsAt.UTC().Unix()
+			win.ResetAt = &ts
+		}
+		return win
+	}
+
+	planType := ""
+	if quota.Signals != nil {
+		planType = strings.TrimSpace(quota.Signals["X-Codex-Plan-Type"])
+	}
+
+	payload := whamBody{
+		PlanType: planType,
+		RateLimit: &whamRateLimit{
+			PrimaryWindow:   makeWindow(coreauth.CodexFiveHourWindowMinutes, fiveHourCeiling),
+			SecondaryWindow: makeWindow(coreauth.CodexWeeklyWindowMinutes, weeklyCeiling),
+		},
+	}
+	return json.Marshal(payload)
 }

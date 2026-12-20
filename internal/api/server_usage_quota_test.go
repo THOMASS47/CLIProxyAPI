@@ -45,6 +45,9 @@ func newUsageQuotaTestServer(t *testing.T, cfg *config.Config, auths []*coreauth
 	v1 := engine.Group("/v1")
 	v1.Use(AuthMiddleware(accessManager))
 	v1.GET("/usage/quota", srv.t3CodeUsageQuotaHandler)
+	v1.GET("/usage/hub/v0/management/auth-files", srv.t3CodeUsageHubAuthFilesHandler)
+	v1.GET("/usage/hub/v0/management/auth-files/models", srv.t3CodeUsageHubAuthFileModelsHandler)
+	v1.POST("/usage/hub/v0/management/api-call", srv.t3CodeUsageHubAPICallHandler)
 	return srv, engine
 }
 
@@ -275,4 +278,117 @@ func TestT3CodeUsageQuotaProbesWhamOnColdStartAndCaches(t *testing.T) {
 
 func formatUnix(ts time.Time) string {
 	return strconv.FormatInt(ts.Unix(), 10)
+}
+
+func TestT3CodeUsageHubShimScalesCeilingsAndStaysReadOnly(t *testing.T) {
+	now := time.Now().UTC()
+	fiveHourReset := now.Add(2 * time.Hour).Truncate(time.Second)
+	weeklyReset := now.Add(72 * time.Hour).Truncate(time.Second)
+
+	cfg := &config.Config{}
+	cfg.APIKeys = []string{"bufka-key"}
+	cfg.CodexUsageCeilings = map[string]config.CodexUsageCeiling{
+		"bufka-key": {FiveHourPercent: 90, WeeklyPercent: 95},
+	}
+
+	codexAuth := &coreauth.Auth{
+		ID:       "codex-acct-1",
+		Provider: "codex",
+		Metadata: map[string]any{
+			"email":      "owner@example.com",
+			"account_id": "secret-account-id",
+		},
+		Quota: coreauth.QuotaState{
+			ObservedAt: now,
+			Signals: map[string]string{
+				"X-Codex-Plan-Type":                "plus",
+				"X-Codex-Primary-Window-Minutes":   "300",
+				"X-Codex-Primary-Used-Percent":     "81",
+				"X-Codex-Primary-Reset-At":         formatUnix(fiveHourReset),
+				"X-Codex-Secondary-Window-Minutes": "10080",
+				"X-Codex-Secondary-Used-Percent":   "19",
+				"X-Codex-Secondary-Reset-At":       formatUnix(weeklyReset),
+			},
+		},
+	}
+
+	_, engine := newUsageQuotaTestServer(t, cfg, []*coreauth.Auth{codexAuth})
+
+	// 1. Unauthenticated auth-files rejected.
+	unauthRec := httptest.NewRecorder()
+	engine.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/v1/usage/hub/v0/management/auth-files", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated hub auth-files status = %d, want 401", unauthRec.Code)
+	}
+
+	// 2. auth-files lists synthetic Codex account with no PII.
+	filesReq := httptest.NewRequest(http.MethodGet, "/v1/usage/hub/v0/management/auth-files", nil)
+	filesReq.Header.Set("Authorization", "Bearer bufka-key")
+	filesRec := httptest.NewRecorder()
+	engine.ServeHTTP(filesRec, filesReq)
+	if filesRec.Code != http.StatusOK {
+		t.Fatalf("auth-files status = %d, want 200: %s", filesRec.Code, filesRec.Body.String())
+	}
+	if strings.Contains(filesRec.Body.String(), "owner@example.com") || strings.Contains(filesRec.Body.String(), "secret-account-id") {
+		t.Fatalf("auth-files leaked PII: %s", filesRec.Body.String())
+	}
+	var filesResp struct {
+		Files []usageHubAuthFile `json:"files"`
+	}
+	if err := json.Unmarshal(filesRec.Body.Bytes(), &filesResp); err != nil {
+		t.Fatalf("unmarshal auth-files: %v", err)
+	}
+	if len(filesResp.Files) != 1 || filesResp.Files[0].ID != "Codex" || filesResp.Files[0].AuthIndex != "codex" || filesResp.Files[0].Provider != "codex" {
+		t.Fatalf("unexpected auth-files response: %+v", filesResp.Files)
+	}
+
+	// 3. api-call for wham/usage returns ceiling-scaled percentages and window lengths.
+	apiCall := func(payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/usage/hub/v0/management/api-call", strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer bufka-key")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+
+	usageRec := apiCall(`{"auth_index":"codex","method":"GET","url":"https://chatgpt.com/backend-api/wham/usage"}`)
+	if usageRec.Code != http.StatusOK {
+		t.Fatalf("wham/usage status = %d, want 200: %s", usageRec.Code, usageRec.Body.String())
+	}
+	var wrapper usageHubAPICallResponse
+	if err := json.Unmarshal(usageRec.Body.Bytes(), &wrapper); err != nil {
+		t.Fatalf("unmarshal api-call wrapper: %v", err)
+	}
+	if wrapper.StatusCode != http.StatusOK {
+		t.Fatalf("wrapper status_code = %d, want 200", wrapper.StatusCode)
+	}
+	var wham codexWhamUsagePayload
+	if err := json.Unmarshal([]byte(wrapper.Body), &wham); err != nil {
+		t.Fatalf("unmarshal wham body: %v", err)
+	}
+	if wham.PlanType != "plus" || wham.RateLimit == nil || wham.RateLimit.PrimaryWindow == nil || wham.RateLimit.SecondaryWindow == nil {
+		t.Fatalf("unexpected wham payload: %+v", wham)
+	}
+	// 81/90 = 90%, 19/95 = 20%
+	if *wham.RateLimit.PrimaryWindow.UsedPercent != 90 || *wham.RateLimit.PrimaryWindow.LimitWindowSeconds != 18000 || *wham.RateLimit.PrimaryWindow.ResetAt != fiveHourReset.Unix() {
+		t.Fatalf("primary window = %+v, want 90%% / 18000s / %d", wham.RateLimit.PrimaryWindow, fiveHourReset.Unix())
+	}
+	if *wham.RateLimit.SecondaryWindow.UsedPercent != 20 || *wham.RateLimit.SecondaryWindow.LimitWindowSeconds != 604800 || *wham.RateLimit.SecondaryWindow.ResetAt != weeklyReset.Unix() {
+		t.Fatalf("secondary window = %+v, want 20%% / 604800s / %d", wham.RateLimit.SecondaryWindow, weeklyReset.Unix())
+	}
+
+	// 4. rate-limit-reset-credits returns empty list; consume POST and arbitrary URLs are forbidden.
+	creditsRec := apiCall(`{"auth_index":"codex","method":"GET","url":"https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"}`)
+	if creditsRec.Code != http.StatusOK || !strings.Contains(creditsRec.Body.String(), `\"credits\":[]`) {
+		t.Fatalf("credits response = %d %s, want 200 empty credits", creditsRec.Code, creditsRec.Body.String())
+	}
+	consumeRec := apiCall(`{"auth_index":"codex","method":"POST","url":"https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"}`)
+	if consumeRec.Code != http.StatusForbidden {
+		t.Fatalf("consume POST status = %d, want 403", consumeRec.Code)
+	}
+	evilRec := apiCall(`{"auth_index":"codex","method":"GET","url":"https://evil.example/steal-token"}`)
+	if evilRec.Code != http.StatusForbidden {
+		t.Fatalf("arbitrary URL status = %d, want 403", evilRec.Code)
+	}
 }
