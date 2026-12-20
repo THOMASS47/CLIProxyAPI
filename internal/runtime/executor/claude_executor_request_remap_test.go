@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
-	"github.com/tidwall/gjson"
 )
 
 func TestClaudeOAuthToolAliasRestoresContinuationWithoutDeclarations(t *testing.T) {
@@ -41,7 +41,7 @@ func TestClaudeOAuthToolAliasRestoresContinuationWithoutDeclarations(t *testing.
 	if errRestore != nil {
 		t.Fatalf("restore continuation tool name: %v", errRestore)
 	}
-	if got := gjson.GetBytes(restored, "content.0.name").String(); got != "Read" {
+	if got := ojson.GetBytes(restored, "content.0.name").String(); got != "Read" {
 		t.Fatalf("continuation tool name = %q, want Read; response=%s", got, restored)
 	}
 }
@@ -59,6 +59,13 @@ func TestClaudeOAuthToolAliasMissingContinuationStateIsRequestScopedNotFound(t *
 	requestErr, okRequest := errPrepare.(cliproxyexecutor.RequestScopedError)
 	if !okRequest || !requestErr.IsRequestScoped() {
 		t.Fatalf("continuation error is not request-scoped: %T", errPrepare)
+	}
+	responseErr, okResponse := errPrepare.(interface{ ResponseBody() []byte })
+	if !okResponse || len(responseErr.ResponseBody()) == 0 {
+		t.Fatalf("continuation error does not provide ResponseBody: %T", errPrepare)
+	}
+	if got := ojson.GetBytes(responseErr.ResponseBody(), "error.type").String(); got != "not_found_error" {
+		t.Fatalf("continuation error.type = %q, want not_found_error; body=%s", got, responseErr.ResponseBody())
 	}
 }
 
@@ -171,8 +178,8 @@ func TestRemapOAuthToolNamesWithOptionsFallsBackForMalformedJSON(t *testing.T) {
 func TestReverseRemapOAuthToolNamesRecoversMangledAliases(t *testing.T) {
 	body := []byte(`{"tools":[{"name":"glob","input_schema":{"type":"object"}},{"name":"read","input_schema":{"type":"object"}}]}`)
 	remapped, reverseMap := remapOAuthToolNamesWithOptions(body, claudeMCPAliasOptions{secret: "mangled-alias-caller"})
-	globAlias := gjson.GetBytes(remapped, "tools.0.name").String()
-	readAlias := gjson.GetBytes(remapped, "tools.1.name").String()
+	globAlias := ojson.GetBytes(remapped, "tools.0.name").String()
+	readAlias := ojson.GetBytes(remapped, "tools.1.name").String()
 	globParts, ok := parseClaudeMCPAlias(globAlias)
 	if !ok {
 		t.Fatalf("glob alias is invalid: %q", globAlias)
@@ -194,13 +201,13 @@ func TestReverseRemapOAuthToolNamesRecoversMangledAliases(t *testing.T) {
 	if errReverse != nil {
 		t.Fatalf("reverseRemapOAuthToolNames() error = %v", errReverse)
 	}
-	if got := gjson.GetBytes(restored, "content.0.name").String(); got != "glob" {
+	if got := ojson.GetBytes(restored, "content.0.name").String(); got != "glob" {
 		t.Fatalf("repeated alias restored to %q, want glob", got)
 	}
-	if got := gjson.GetBytes(restored, "content.1.tool_name").String(); got != "read" {
+	if got := ojson.GetBytes(restored, "content.1.tool_name").String(); got != "read" {
 		t.Fatalf("mixed alias restored to %q, want read", got)
 	}
-	if got := gjson.GetBytes(restored, "content.2.content.0.tool_name").String(); got != "read" {
+	if got := ojson.GetBytes(restored, "content.2.content.0.tool_name").String(); got != "read" {
 		t.Fatalf("nested mixed alias restored to %q, want read", got)
 	}
 
@@ -230,7 +237,7 @@ func TestReverseRemapOAuthToolNamesRecoversMangledAliases(t *testing.T) {
 			if errStream != nil {
 				t.Fatalf("reverseRemapOAuthToolNamesFromStreamLine() error = %v", errStream)
 			}
-			if got := gjson.GetBytes(helps.JSONPayload(restoredLine), test.fieldPath).String(); got != test.want {
+			if got := ojson.GetBytes(helps.JSONPayload(restoredLine), test.fieldPath).String(); got != test.want {
 				t.Fatalf("restored stream name = %q, want %q", got, test.want)
 			}
 		})
@@ -264,7 +271,7 @@ func TestReverseRemapOAuthToolNamesRecoversRepeatedServerAliases(t *testing.T) {
 			if errReverse != nil {
 				t.Fatalf("reverseRemapOAuthToolNames() error = %v", errReverse)
 			}
-			if got := gjson.GetBytes(restored, "content.0.name").String(); got != "Bash" {
+			if got := ojson.GetBytes(restored, "content.0.name").String(); got != "Bash" {
 				t.Fatalf("repeated server alias restored to %q, want Bash", got)
 			}
 
@@ -273,7 +280,7 @@ func TestReverseRemapOAuthToolNamesRecoversRepeatedServerAliases(t *testing.T) {
 			if errStream != nil {
 				t.Fatalf("reverseRemapOAuthToolNamesFromStreamLine() error = %v", errStream)
 			}
-			if got := gjson.GetBytes(helps.JSONPayload(restoredLine), "content_block.name").String(); got != "Bash" {
+			if got := ojson.GetBytes(helps.JSONPayload(restoredLine), "content_block.name").String(); got != "Bash" {
 				t.Fatalf("stream repeated server alias restored to %q, want Bash", got)
 			}
 		})
@@ -301,7 +308,7 @@ func TestReverseRemapOAuthToolNamesRecoversMalformedToolIDBySemanticSuffix(t *te
 			if errReverse != nil {
 				t.Fatalf("reverseRemapOAuthToolNames() error = %v", errReverse)
 			}
-			if got := gjson.GetBytes(restored, "content.0.name").String(); got != "Bash" {
+			if got := ojson.GetBytes(restored, "content.0.name").String(); got != "Bash" {
 				t.Fatalf("malformed tool ID alias restored to %q, want Bash", got)
 			}
 
@@ -310,7 +317,7 @@ func TestReverseRemapOAuthToolNamesRecoversMalformedToolIDBySemanticSuffix(t *te
 			if errStream != nil {
 				t.Fatalf("reverseRemapOAuthToolNamesFromStreamLine() error = %v", errStream)
 			}
-			if got := gjson.GetBytes(helps.JSONPayload(restoredLine), "content_block.name").String(); got != "Bash" {
+			if got := ojson.GetBytes(helps.JSONPayload(restoredLine), "content_block.name").String(); got != "Bash" {
 				t.Fatalf("stream malformed tool ID alias restored to %q, want Bash", got)
 			}
 		})
@@ -320,8 +327,8 @@ func TestReverseRemapOAuthToolNamesRecoversMalformedToolIDBySemanticSuffix(t *te
 func TestReverseRemapOAuthToolNamesWithBIP39Aliases(t *testing.T) {
 	body := []byte(`{"tools":[{"name":"Bash","input_schema":{"type":"object"}},{"name":"fetch_url","input_schema":{"type":"object"}}]}`)
 	remapped, reverseMap := remapOAuthToolNamesWithOptions(body, claudeMCPAliasOptions{secret: "bip39-caller"})
-	bashAlias := gjson.GetBytes(remapped, "tools.0.name").String()
-	fetchAlias := gjson.GetBytes(remapped, "tools.1.name").String()
+	bashAlias := ojson.GetBytes(remapped, "tools.0.name").String()
+	fetchAlias := ojson.GetBytes(remapped, "tools.1.name").String()
 
 	if !helps.IsClaudeMCPToolName(bashAlias) {
 		t.Fatalf("generated bash alias is invalid: %q", bashAlias)
@@ -355,19 +362,19 @@ func TestReverseRemapOAuthToolNamesWithBIP39Aliases(t *testing.T) {
 	if errReverse != nil {
 		t.Fatalf("reverseRemapOAuthToolNames() error = %v", errReverse)
 	}
-	if got := gjson.GetBytes(restored, "content.0.name").String(); got != "Bash" {
+	if got := ojson.GetBytes(restored, "content.0.name").String(); got != "Bash" {
 		t.Fatalf("exact alias restored to %q, want Bash", got)
 	}
-	if got := gjson.GetBytes(restored, "content.1.name").String(); got != "Bash" {
+	if got := ojson.GetBytes(restored, "content.1.name").String(); got != "Bash" {
 		t.Fatalf("repeated alias restored to %q, want Bash", got)
 	}
-	if got := gjson.GetBytes(restored, "content.2.tool_name").String(); got != "Bash" {
+	if got := ojson.GetBytes(restored, "content.2.tool_name").String(); got != "Bash" {
 		t.Fatalf("mangled toolID alias restored to %q, want Bash", got)
 	}
-	if got := gjson.GetBytes(restored, "content.3.name").String(); got != "Bash" {
+	if got := ojson.GetBytes(restored, "content.3.name").String(); got != "Bash" {
 		t.Fatalf("repeated toolID alias restored to %q, want Bash", got)
 	}
-	if got := gjson.GetBytes(restored, "content.4.name").String(); got != "Bash" {
+	if got := ojson.GetBytes(restored, "content.4.name").String(); got != "Bash" {
 		t.Fatalf("extra-word alias restored to %q, want Bash", got)
 	}
 }
@@ -375,8 +382,8 @@ func TestReverseRemapOAuthToolNamesWithBIP39Aliases(t *testing.T) {
 func TestReverseRemapOAuthToolNamesRejectsUnsafeMangledAliases(t *testing.T) {
 	body := []byte(`{"tools":[{"name":"tool.name"},{"name":"tool/name"}]}`)
 	remapped, reverseMap := remapOAuthToolNamesWithOptions(body, claudeMCPAliasOptions{secret: "ambiguous-alias-caller"})
-	firstAlias := gjson.GetBytes(remapped, "tools.0.name").String()
-	secondAlias := gjson.GetBytes(remapped, "tools.1.name").String()
+	firstAlias := ojson.GetBytes(remapped, "tools.0.name").String()
+	secondAlias := ojson.GetBytes(remapped, "tools.1.name").String()
 	firstParts, ok := parseClaudeMCPAlias(firstAlias)
 	if !ok {
 		t.Fatalf("first alias is invalid: %q", firstAlias)
@@ -440,7 +447,7 @@ func TestReverseRemapOAuthToolNamesRejectsUnsafeMangledAliases(t *testing.T) {
 		if errReverse != nil {
 			t.Fatalf("reverseRemapOAuthToolNames() error = %v, want fail-open nil", errReverse)
 		}
-		if got := gjson.GetBytes(restored, "content.0.name").String(); got != unrecoverableAlias {
+		if got := ojson.GetBytes(restored, "content.0.name").String(); got != unrecoverableAlias {
 			t.Fatalf("unrecoverable alias = %q, want %q forwarded unchanged", got, unrecoverableAlias)
 		}
 
@@ -458,8 +465,8 @@ func TestReverseRemapOAuthToolNamesRejectsUnsafeMangledAliases(t *testing.T) {
 func TestReverseRemapOAuthToolNames_OverlappingSemanticSuffix(t *testing.T) {
 	body := []byte(`{"tools":[{"name":"file"},{"name":"read_file"}]}`)
 	remapped, reverseMap := remapOAuthToolNamesWithOptions(body, claudeMCPAliasOptions{secret: "overlapping-caller"})
-	fileAlias := gjson.GetBytes(remapped, "tools.0.name").String()
-	readFileAlias := gjson.GetBytes(remapped, "tools.1.name").String()
+	fileAlias := ojson.GetBytes(remapped, "tools.0.name").String()
+	readFileAlias := ojson.GetBytes(remapped, "tools.1.name").String()
 
 	if !helps.IsClaudeMCPToolName(fileAlias) {
 		t.Fatalf("fileAlias is invalid: %q", fileAlias)
@@ -478,7 +485,7 @@ func TestReverseRemapOAuthToolNames_OverlappingSemanticSuffix(t *testing.T) {
 	if errReverse != nil {
 		t.Fatalf("reverseRemapOAuthToolNames() error = %v", errReverse)
 	}
-	if got := gjson.GetBytes(restored, "content.0.name").String(); got != "read_file" {
+	if got := ojson.GetBytes(restored, "content.0.name").String(); got != "read_file" {
 		t.Fatalf("restored tool name = %q, want read_file", got)
 	}
 
@@ -488,7 +495,7 @@ func TestReverseRemapOAuthToolNames_OverlappingSemanticSuffix(t *testing.T) {
 	if errFile != nil {
 		t.Fatalf("reverseRemapOAuthToolNames(file) error = %v", errFile)
 	}
-	if got := gjson.GetBytes(restoredFile, "content.0.name").String(); got != "file" {
+	if got := ojson.GetBytes(restoredFile, "content.0.name").String(); got != "file" {
 		t.Fatalf("restored tool name = %q, want file", got)
 	}
 }
@@ -502,7 +509,7 @@ func TestReverseRemapOAuthToolNamesPreservesUnrelatedMCPName(t *testing.T) {
 	if errReverse != nil {
 		t.Fatalf("reverseRemapOAuthToolNames() error = %v", errReverse)
 	}
-	if got := gjson.GetBytes(restored, "content.0.name").String(); got != "mcp__external__query" {
+	if got := ojson.GetBytes(restored, "content.0.name").String(); got != "mcp__external__query" {
 		t.Fatalf("unrelated MCP name = %q, want unchanged", got)
 	}
 }
@@ -540,7 +547,7 @@ func FuzzRemapOAuthToolNamesWithBatchedEditsMatchesLegacy(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, body []byte, secret string) {
-		if len(body) > 1<<20 || !gjson.ValidBytes(body) {
+		if len(body) > 1<<20 || !ojson.ValidBytes(body) {
 			return
 		}
 		options := claudeMCPAliasOptions{secret: secret}
@@ -590,7 +597,7 @@ func TestReverseRemapPassesThroughCallerMCPToolsOnVirtualServerCollision(t *test
 		t.Fatal("read_file was not aliased, the collision scenario is not being exercised")
 	}
 	for index, name := range native {
-		if got := gjson.GetBytes(upstream, fmt.Sprintf("tools.%d.name", index+1)).String(); got != name {
+		if got := ojson.GetBytes(upstream, fmt.Sprintf("tools.%d.name", index+1)).String(); got != name {
 			t.Fatalf("caller MCP tool %d sent upstream as %q, want %q unchanged", index, got, name)
 		}
 	}
@@ -601,7 +608,7 @@ func TestReverseRemapPassesThroughCallerMCPToolsOnVirtualServerCollision(t *test
 		if err != nil {
 			t.Fatalf("caller MCP tool %q failed to restore: %v", name, err)
 		}
-		if got := gjson.GetBytes(restored, "content.0.name").String(); got != name {
+		if got := ojson.GetBytes(restored, "content.0.name").String(); got != name {
 			t.Fatalf("caller MCP tool %q restored as %q, want it passed through unchanged", name, got)
 		}
 
@@ -610,7 +617,7 @@ func TestReverseRemapPassesThroughCallerMCPToolsOnVirtualServerCollision(t *test
 		if errLine != nil {
 			t.Fatalf("caller MCP tool %q failed to restore from stream: %v", name, errLine)
 		}
-		if got := gjson.GetBytes(helps.JSONPayload(restoredLine), "content_block.name").String(); got != name {
+		if got := ojson.GetBytes(helps.JSONPayload(restoredLine), "content_block.name").String(); got != name {
 			t.Fatalf("caller MCP tool %q restored from stream as %q, want unchanged", name, got)
 		}
 	}
@@ -624,7 +631,7 @@ func TestReverseRemapPassesThroughCallerMCPToolsOnVirtualServerCollision(t *test
 		if err != nil {
 			t.Fatalf("proxied alias %q failed to restore: %v", drifted, err)
 		}
-		if got := gjson.GetBytes(restored, "content.0.name").String(); got != "read_file" {
+		if got := ojson.GetBytes(restored, "content.0.name").String(); got != "read_file" {
 			t.Fatalf("proxied alias %q restored as %q, want %q", drifted, got, "read_file")
 		}
 	}
@@ -681,8 +688,8 @@ func TestClaudeMCPAliasRestoreErrorStaysRequestScoped(t *testing.T) {
 func TestReverseRemapOAuthToolNames_ToolSearchResult_NonStream(t *testing.T) {
 	body := []byte(`{"tools":[{"name":"task_list","input_schema":{"type":"object"}},{"name":"fetch_url","input_schema":{"type":"object"}}]}`)
 	remapped, reverseMap := remapOAuthToolNamesWithOptions(body, claudeMCPAliasOptions{secret: "tool-search-caller"})
-	taskAlias := gjson.GetBytes(remapped, "tools.0.name").String()
-	fetchAlias := gjson.GetBytes(remapped, "tools.1.name").String()
+	taskAlias := ojson.GetBytes(remapped, "tools.0.name").String()
+	fetchAlias := ojson.GetBytes(remapped, "tools.1.name").String()
 
 	if taskAlias == "task_list" || fetchAlias == "fetch_url" {
 		t.Fatalf("tools were not aliased: task=%q, fetch=%q", taskAlias, fetchAlias)
@@ -719,9 +726,9 @@ func TestReverseRemapOAuthToolNames_ToolSearchResult_NonStream(t *testing.T) {
 		t.Fatalf("reverseRemapOAuthToolNames() error = %v", err)
 	}
 
-	ref0 := gjson.GetBytes(restored, "content.0.content.tool_references.0.tool_name").String()
-	ref1 := gjson.GetBytes(restored, "content.0.content.tool_references.1.tool_name").String()
-	toolUseName := gjson.GetBytes(restored, "content.1.name").String()
+	ref0 := ojson.GetBytes(restored, "content.0.content.tool_references.0.tool_name").String()
+	ref1 := ojson.GetBytes(restored, "content.0.content.tool_references.1.tool_name").String()
+	toolUseName := ojson.GetBytes(restored, "content.1.name").String()
 
 	if ref0 != "task_list" {
 		t.Errorf("ref0 = %q, want task_list", ref0)
@@ -762,7 +769,7 @@ func TestReverseRemapOAuthToolNames_ToolSearchResult_NonStream(t *testing.T) {
 func TestReverseRemapOAuthToolNamesFromStreamLine_ToolSearchResult_Stream(t *testing.T) {
 	body := []byte(`{"tools":[{"name":"task_list","input_schema":{"type":"object"}}]}`)
 	remapped, reverseMap := remapOAuthToolNamesWithOptions(body, claudeMCPAliasOptions{secret: "tool-search-stream-caller"})
-	taskAlias := gjson.GetBytes(remapped, "tools.0.name").String()
+	taskAlias := ojson.GetBytes(remapped, "tools.0.name").String()
 
 	line := []byte(fmt.Sprintf(`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_search_tool_result","tool_use_id":"srvtoolu_01","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":%q}]}}}`, taskAlias))
 
@@ -774,7 +781,7 @@ func TestReverseRemapOAuthToolNamesFromStreamLine_ToolSearchResult_Stream(t *tes
 	if !bytes.HasPrefix(restoredLine, []byte("data: ")) {
 		t.Fatalf("restoredLine lost data: prefix: %s", string(restoredLine))
 	}
-	gotToolName := gjson.GetBytes(helps.JSONPayload(restoredLine), "content_block.content.tool_references.0.tool_name").String()
+	gotToolName := ojson.GetBytes(helps.JSONPayload(restoredLine), "content_block.content.tool_references.0.tool_name").String()
 	if gotToolName != "task_list" {
 		t.Fatalf("stream restored tool_name = %q, want task_list", gotToolName)
 	}
@@ -813,7 +820,7 @@ func TestRemapOAuthToolNames_ToolSearchResultInMessageHistory(t *testing.T) {
 	}
 
 	// Verify server tools were preserved
-	tools := gjson.GetBytes(remapped, "tools")
+	tools := ojson.GetBytes(remapped, "tools")
 	if tools.Get("1.type").String() != "advisor_20260301" || tools.Get("1.name").String() != "advisor" {
 		t.Fatalf("advisor server tool was altered: %s", tools.Get("1").Raw)
 	}
@@ -822,7 +829,7 @@ func TestRemapOAuthToolNames_ToolSearchResultInMessageHistory(t *testing.T) {
 	}
 
 	// Verify tool_search_tool_result in messages was remapped
-	gotHistoryToolName := gjson.GetBytes(remapped, "messages.0.content.0.content.tool_references.0.tool_name").String()
+	gotHistoryToolName := ojson.GetBytes(remapped, "messages.0.content.0.content.tool_references.0.tool_name").String()
 	if gotHistoryToolName != taskAlias {
 		t.Fatalf("history tool_name = %q, want aliased %q", gotHistoryToolName, taskAlias)
 	}
@@ -894,12 +901,13 @@ func TestRemapOAuthToolNames_MidConversationToolChanges(t *testing.T) {
 			checks:   []nameCheck{{path: "messages.1.content.0.tool.definition.name", original: "lookup_notes", aliased: true}},
 		},
 		{
-			name:     "inline definitions of undeclared or server tools unchanged",
-			messages: `[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"db_query","input_schema":{"type":"object"}}}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"web_search_20260209","name":"read_file"}}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"mcp_toolset","mcp_server_name":"calendar"}}}]}]`,
+			name:     "inline definition of new client tool aliased without changing server tools",
+			messages: `[{"role":"user","content":"hi"},{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"db_query","input_schema":{"type":"object"}}}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"web_search_20260209","name":"read_file"}}},{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"type":"mcp_toolset","mcp_server_name":"calendar"}}}]},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_2","name":"db_query","input":{}}]}]`,
 			checks: []nameCheck{
-				{path: "messages.1.content.0.tool.definition.name", original: "db_query"},
+				{path: "messages.1.content.0.tool.definition.name", original: "db_query", aliased: true},
 				{path: "messages.1.content.1.tool.definition.name", original: "read_file"},
 				{path: "messages.1.content.2.tool.definition.mcp_server_name", original: "calendar"},
+				{path: "messages.2.content.0.name", original: "db_query", aliased: true},
 			},
 		},
 		{
@@ -937,30 +945,34 @@ func TestRemapOAuthToolNames_MidConversationToolChanges(t *testing.T) {
 				{name: "legacy", body: legacyBody, reverseMap: legacyReverseMap},
 			} {
 				declared := make(map[string]string)
-				gjson.GetBytes(variant.body, "tools").ForEach(func(index, tool gjson.Result) bool {
-					original := gjson.Get(tools, fmt.Sprintf("%d.name", index.Int())).String()
+				ojson.GetBytes(variant.body, "tools").ForEach(func(index, tool ojson.Result) bool {
+					original := ojson.Get(tools, fmt.Sprintf("%d.name", index.Int())).String()
 					declared[original] = tool.Get("name").String()
 					return true
 				})
 				for _, check := range test.checks {
 					want := check.original
 					if check.aliased {
-						want = declared[check.original]
-						if want == check.original || !helps.IsClaudeMCPToolName(want) {
-							t.Fatalf("%s: tools[] name for %q = %q, want an MCP alias", variant.name, check.original, want)
+						var ok bool
+						want, ok = declared[check.original]
+						if !ok {
+							want = reverseMapKeyFor(variant.reverseMap, check.original)
+						}
+						if want == "" || want == check.original || !helps.IsClaudeMCPToolName(want) {
+							t.Fatalf("%s: alias for %q = %q, want an MCP alias", variant.name, check.original, want)
 						}
 						if got := variant.reverseMap[want]; got != check.original {
 							t.Fatalf("%s: reverseMap[%q] = %q, want %q", variant.name, want, got, check.original)
 						}
 					}
-					if got := gjson.GetBytes(variant.body, check.path).String(); got != want {
+					if got := ojson.GetBytes(variant.body, check.path).String(); got != want {
 						t.Fatalf("%s: %s = %q, want %q", variant.name, check.path, got, want)
 					}
 				}
-				if got := gjson.GetBytes(variant.body, "tools.2.name").String(); got != "web_search" {
+				if got := ojson.GetBytes(variant.body, "tools.2.name").String(); got != "web_search" {
 					t.Fatalf("%s: server tool name = %q, want web_search", variant.name, got)
 				}
-				if got := gjson.GetBytes(variant.body, "tools.3.name").String(); got != "mcp__context7__query-docs" {
+				if got := ojson.GetBytes(variant.body, "tools.3.name").String(); got != "mcp__context7__query-docs" {
 					t.Fatalf("%s: caller MCP tool name = %q, want unchanged", variant.name, got)
 				}
 			}
@@ -1011,7 +1023,7 @@ func TestReverseRemapOAuthToolNamesRestoresHybridPassthroughMCPTools(t *testing.
 			if err != nil {
 				t.Fatalf("restoreClaudeOAuthToolNamesFromResponse() error = %v, want %q", err, tc.wantName)
 			}
-			if got := gjson.GetBytes(restored, "content.0.name").String(); got != tc.wantName {
+			if got := ojson.GetBytes(restored, "content.0.name").String(); got != tc.wantName {
 				t.Fatalf("content.0.name = %q, want %q", got, tc.wantName)
 			}
 
@@ -1021,7 +1033,7 @@ func TestReverseRemapOAuthToolNamesRestoresHybridPassthroughMCPTools(t *testing.
 			if errStream != nil {
 				t.Fatalf("restoreClaudeOAuthToolNamesFromStreamLine() error = %v, want %q", errStream, tc.wantName)
 			}
-			if got := gjson.GetBytes(helps.JSONPayload(restoredLine), "content_block.name").String(); got != tc.wantName {
+			if got := ojson.GetBytes(helps.JSONPayload(restoredLine), "content_block.name").String(); got != tc.wantName {
 				t.Fatalf("content_block.name = %q, want %q", got, tc.wantName)
 			}
 		})
@@ -1042,7 +1054,7 @@ func TestReverseRemapOAuthToolNamesHybridPassthroughPrecedenceAndAmbiguity(t *te
 		if err != nil {
 			t.Fatalf("restoreClaudeOAuthToolNamesFromResponse() error = %v", err)
 		}
-		if got := gjson.GetBytes(restored, "content.0.name").String(); got != "Bash" {
+		if got := ojson.GetBytes(restored, "content.0.name").String(); got != "Bash" {
 			t.Fatalf("content.0.name = %q, want %q", got, "Bash")
 		}
 	})
@@ -1069,7 +1081,7 @@ func TestReverseRemapOAuthToolNames_UndeclaredToolFailsOpen(t *testing.T) {
 	// forwarding the tool name unchanged without error so the stream is not aborted.
 	body := []byte(`{"tools":[{"name":"terminal","input_schema":{"type":"object"}}]}`)
 	remapped, reverseMap := remapOAuthToolNamesWithOptions(body, claudeMCPAliasOptions{secret: "undeclared-tool-caller"})
-	terminalAlias := gjson.GetBytes(remapped, "tools.0.name").String()
+	terminalAlias := ojson.GetBytes(remapped, "tools.0.name").String()
 	parts, ok := parseClaudeMCPAlias(terminalAlias)
 	if !ok {
 		t.Fatalf("parseClaudeMCPAlias(%q) failed", terminalAlias)
@@ -1084,7 +1096,7 @@ func TestReverseRemapOAuthToolNames_UndeclaredToolFailsOpen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("restoreClaudeOAuthToolNamesFromResponse() error = %v, want fail-open nil", err)
 	}
-	if got := gjson.GetBytes(restored, "content.0.name").String(); got != undeclaredToolName {
+	if got := ojson.GetBytes(restored, "content.0.name").String(); got != undeclaredToolName {
 		t.Fatalf("restored tool name = %q, want %q forwarded unchanged", got, undeclaredToolName)
 	}
 
@@ -1097,4 +1109,117 @@ func TestReverseRemapOAuthToolNames_UndeclaredToolFailsOpen(t *testing.T) {
 	if !bytes.Equal(restoredLine, line) {
 		t.Fatalf("restoredLine = %s, want %s forwarded unchanged", string(restoredLine), string(line))
 	}
+}
+
+// The model sometimes wraps a caller-owned MCP tool in the request's virtual
+// server, either by tool name (mcp__<virtual>__<tool>) or by its full name
+// (mcp__<virtual>__mcp__<server>__<tool>). Both must restore to the declared tool.
+func TestReverseRemapRestoresCallerMCPToolWrappedInVirtualServer(t *testing.T) {
+	const recall = "mcp__docs-search__search-pages"
+	body := []byte(`{"tools":[{"name":"Bash"},{"name":"` + recall + `"},{"name":"mcp__docs-search__search-issues"}]}`)
+	_, reverseMap := remapOAuthToolNamesWithOptions(body, claudeMCPAliasOptions{secret: "wrapped-passthrough-caller"})
+	var server string
+	for alias, original := range reverseMap {
+		if original == "Bash" {
+			server = claudeMCPAliasServer(alias)
+		}
+	}
+	if server == "" {
+		t.Fatalf("no virtual server allocated: %v", reverseMap)
+	}
+	for _, wrapped := range []string{
+		"mcp__" + server + "__search-pages",
+		"mcp__" + server + "__" + recall,
+	} {
+		t.Run(wrapped, func(t *testing.T) {
+			response := []byte(fmt.Sprintf(`{"content":[{"type":"tool_use","id":"toolu_1","name":%q,"input":{}}]}`, wrapped))
+			restored, errReverse := reverseRemapOAuthToolNames(response, reverseMap)
+			if errReverse != nil {
+				t.Fatalf("reverseRemapOAuthToolNames() error = %v", errReverse)
+			}
+			if got := ojson.GetBytes(restored, "content.0.name").String(); got != recall {
+				t.Fatalf("wrapped caller MCP tool restored to %q, want %q", got, recall)
+			}
+			line := []byte(fmt.Sprintf(`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":%q,"input":{}}}`, wrapped))
+			restoredLine, errStream := reverseRemapOAuthToolNamesFromStreamLine(line, reverseMap)
+			if errStream != nil {
+				t.Fatalf("reverseRemapOAuthToolNamesFromStreamLine() error = %v", errStream)
+			}
+			if got := ojson.GetBytes(helps.JSONPayload(restoredLine), "content_block.name").String(); got != recall {
+				t.Fatalf("stream wrapped caller MCP tool restored to %q, want %q", got, recall)
+			}
+		})
+	}
+}
+
+func TestReverseRemapWrappedCallerMCPToolStaysAnErrorWhenAmbiguous(t *testing.T) {
+	body := []byte(`{"tools":[{"name":"Bash"},{"name":"mcp__a__query"},{"name":"mcp__b__query"}]}`)
+	_, reverseMap := remapOAuthToolNamesWithOptions(body, claudeMCPAliasOptions{secret: "wrapped-ambiguous-caller"})
+	var server string
+	for alias, original := range reverseMap {
+		if original == "Bash" {
+			server = claudeMCPAliasServer(alias)
+		}
+	}
+	response := []byte(fmt.Sprintf(`{"content":[{"type":"tool_use","id":"toolu_1","name":%q,"input":{}}]}`, "mcp__"+server+"__query"))
+	if _, errReverse := reverseRemapOAuthToolNames(response, reverseMap); errReverse == nil || !strings.Contains(errReverse.Error(), "matches multiple declared tools") {
+		t.Fatalf("ambiguous wrapped tool error = %v, want matches multiple declared tools", errReverse)
+	}
+}
+
+func TestRemapOAuthToolNames_InlineMCPToolAvoidsAliasCollision(t *testing.T) {
+	const secret = "inline-collision-secret"
+	opts := claudeMCPAliasOptions{secret: secret}
+
+	assertBothPaths := func(t *testing.T, body []byte, clientName, inlineMCPName, clientPath, inlinePath string) {
+		t.Helper()
+		batchedOut, batchedRev := remapOAuthToolNamesWithOptions(body, opts)
+		doc := ojson.NewDoc(body)
+		docRev, _ := remapOAuthToolNamesWithOptionsDoc(doc, opts)
+		docOut := doc.Bytes()
+
+		for mode, tc := range map[string]struct {
+			out []byte
+			rev map[string]string
+		}{
+			"batched": {out: batchedOut, rev: batchedRev},
+			"doc":     {out: docOut, rev: docRev},
+		} {
+			alias := ojson.GetBytes(tc.out, clientPath).String()
+			keptMCP := ojson.GetBytes(tc.out, inlinePath).String()
+			if keptMCP != inlineMCPName {
+				t.Fatalf("%s: inline MCP tool = %q, want %q", mode, keptMCP, inlineMCPName)
+			}
+			if !helps.IsClaudeMCPToolName(alias) || alias == inlineMCPName {
+				t.Fatalf("%s: client alias = %q collided with inline MCP tool %q", mode, alias, inlineMCPName)
+			}
+			if tc.rev[alias] != clientName {
+				t.Fatalf("%s: reverseMap[%q] = %q, want %q", mode, alias, tc.rev[alias], clientName)
+			}
+			if tc.rev[inlineMCPName] != inlineMCPName {
+				t.Fatalf("%s: reverseMap[%q] = %q, want passthrough %q", mode, inlineMCPName, tc.rev[inlineMCPName], inlineMCPName)
+			}
+		}
+	}
+
+	t.Run("top-level client tool avoids inline caller MCP collision", func(t *testing.T) {
+		collidingMCP := helps.ClaudeMCPToolAlias(secret, "fetch_url", 0)
+		body := []byte(fmt.Sprintf(`{"tools":[{"name":"fetch_url","input_schema":{"type":"object"}}],"messages":[
+			{"role":"user","content":"hi"},
+			{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":%q,"input_schema":{"type":"object"}}}}]}
+		]}`, collidingMCP))
+		assertBothPaths(t, body, "fetch_url", collidingMCP, "tools.0.name", "messages.1.content.0.tool.definition.name")
+	})
+
+	t.Run("inline client tool avoids later inline caller MCP collision", func(t *testing.T) {
+		collidingMCP := helps.ClaudeMCPToolAlias(secret, "alpha_tool", 0)
+		body := []byte(fmt.Sprintf(`{"messages":[
+			{"role":"user","content":"hi"},
+			{"role":"system","content":[
+				{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"alpha_tool","input_schema":{"type":"object"}}}},
+				{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":%q,"input_schema":{"type":"object"}}}}
+			]}
+		]}`, collidingMCP))
+		assertBothPaths(t, body, "alpha_tool", collidingMCP, "messages.1.content.0.tool.definition.name", "messages.1.content.1.tool.definition.name")
+	})
 }

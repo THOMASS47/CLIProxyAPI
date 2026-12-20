@@ -3,7 +3,7 @@ package config
 import (
 	"bytes"
 	"fmt"
-	"os"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -14,47 +14,63 @@ import (
 // Existing v8 documents are saved in the latest layout. Successful migration
 // also synchronizes cfg's OAuth scope for runtime snapshots.
 func SaveConfigPreserveComments(configFile string, cfg *Config, migrateV8 ...bool) error {
-	persistCfg := cfg
-	migrating := len(migrateV8) > 0 && migrateV8[0]
-	// Load original YAML as a node tree to preserve comments and ordering.
-	data, err := os.ReadFile(configFile)
+	var migrated *Config
+	var commented []ArchivedV8Section
+	err := withConfigFile(configFile, configWrite, func(file *lockedConfigFile) error {
+		data, cfgAfter, sections, errRender := renderConfigSave(file.snapshot.data, cfg, len(migrateV8) > 0 && migrateV8[0])
+		if errRender != nil {
+			return errRender
+		}
+		if _, errWrite := file.replace(data); errWrite != nil {
+			return errWrite
+		}
+		migrated, commented = cfgAfter, sections
+		return nil
+	})
 	if err != nil {
 		return err
 	}
+	WarnUnrecognizedV8Sections(commented)
+	if migrated != nil {
+		// Keep runtime-only values intact and publish scope only after the write succeeds.
+		cfg.OAuthOnlyFields = migrated.OAuthOnlyFields
+	}
+	return nil
+}
 
-	var original yaml.Node
-	if err = yaml.Unmarshal(data, &original); err != nil {
-		return err
+func renderConfigSave(data []byte, persistCfg *Config, migrating bool) ([]byte, *Config, []ArchivedV8Section, error) {
+	docs, err := decodeConfigStream(data)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	if original.Kind != yaml.DocumentNode || len(original.Content) == 0 {
-		return fmt.Errorf("invalid yaml document structure")
+	if len(docs) == 0 || docs[0].Content[0].Kind != yaml.MappingNode {
+		return nil, nil, nil, fmt.Errorf("expected root mapping node")
 	}
-	if original.Content[0] == nil || original.Content[0].Kind != yaml.MappingNode {
-		return fmt.Errorf("expected root mapping node")
-	}
+	original := docs[0]
+
 	layout := deepCopyNode(original.Content[0])
 	flat, err := flattenV8(layout)
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
-	original.Content[0] = flat
 	layout = expandConfigAliases(layout)
 	migrating = migrating || IsV8ConfigLayout(layout)
+	original.Content[0] = flat
 
 	// Marshal the current cfg to YAML, then unmarshal to a yaml.Node we can merge from.
 	rendered, err := yaml.Marshal((*legacyConfig)(persistCfg))
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
 	var generated yaml.Node
 	if err = yaml.Unmarshal(rendered, &generated); err != nil {
-		return err
+		return nil, nil, nil, err
 	}
 	if generated.Kind != yaml.DocumentNode || len(generated.Content) == 0 || generated.Content[0] == nil {
-		return fmt.Errorf("invalid generated yaml structure")
+		return nil, nil, nil, fmt.Errorf("invalid generated yaml structure")
 	}
 	if generated.Content[0].Kind != yaml.MappingNode {
-		return fmt.Errorf("expected generated root mapping node")
+		return nil, nil, nil, fmt.Errorf("expected generated root mapping node")
 	}
 
 	// Keep obsolete roots until v8 migration can preserve them as comments.
@@ -69,12 +85,41 @@ func SaveConfigPreserveComments(configFile string, cfg *Config, migrateV8 ...boo
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "oauth-model-alias")
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "oauth-request-scoped-errors")
 	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "oauth-settings")
+	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "antigravity", "sensitive-words-replace")
+	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "antigravity", "sensitive-patterns-replace")
+	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "devin", "sensitive-words-replace")
+	pruneMappingToGeneratedKeys(original.Content[0], generated.Content[0], "devin", "sensitive-patterns-replace")
 	replacePluginConfigsSubtree(original.Content[0], generated.Content[0])
+	if persistCfg != nil && persistCfg.Claude.OAuthIncludeCreateAPIKey == nil {
+		deleteYAMLPath(original.Content[0], "claude.oauth-include-create-api-key")
+	}
+	if persistCfg != nil && !persistCfg.Claude.Cloak.CallerSystemAsReminder {
+		if node := yamlPath(original.Content[0], "claude.cloak.caller-system-as-reminder"); node != nil {
+			node.Kind = yaml.ScalarNode
+			node.Content = nil
+			node.Tag = "!!bool"
+			node.Value = "false"
+		}
+	}
+	if persistCfg != nil {
+		if len(NormalizeCodexExtraUserAgents(persistCfg.Client.Codex.ExtraUserAgents)) == 0 {
+			deleteYAMLPath(original.Content[0], "client.codex.extra-user-agents")
+		}
+		if strings.TrimSpace(persistCfg.GoogleUltra.ClientID) == "" {
+			deleteYAMLPath(original.Content[0], "google-ultra.client-id")
+		}
+		if strings.TrimSpace(persistCfg.GoogleUltra.ClientSecret) == "" {
+			deleteYAMLPath(original.Content[0], "google-ultra.client-secret")
+		}
+		if strings.TrimSpace(persistCfg.GoogleUltra.ClientVersion) == "" {
+			deleteYAMLPath(original.Content[0], "google-ultra.client-version")
+		}
+	}
 
 	// Merge generated into original in-place, preserving comments/order of existing nodes.
 	mergeMappingPreserve(original.Content[0], generated.Content[0])
 	if err = restoreV8Layout(original.Content[0], layout, data, generated.Content[0]); err != nil {
-		return err
+		return nil, nil, nil, err
 	}
 	if !migrating {
 		// Keep historical client fields at their original legacy paths. Otherwise
@@ -88,98 +133,72 @@ func SaveConfigPreserveComments(configFile string, cfg *Config, migrateV8 ...boo
 			setYAMLPathWithComments(original.Content[0], alias.old, copy)
 		}
 	}
-	normalizeCollectionNodeStyles(original.Content[0])
+	NormalizeCollectionNodeStyles(original.Content[0])
 
-	// Encode and validate the layout before opening the destination for writing.
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err = enc.Encode(&original); err != nil {
-		_ = enc.Close()
-		return err
+	// Encode and validate before writing, without normalizing subsequent documents.
+	data, err = encodeConfigDocument(original, data, docs)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	if err = enc.Close(); err != nil {
-		return err
-	}
-	data = NormalizeCommentIndentation(buf.Bytes())
 	var migrated *Config
+	var commented []ArchivedV8Section
 	if migrating {
-		data, _, err = NormalizeConfigLayout(data, true)
-		if err != nil {
-			return err
+		normalized, _, sections, errNormalize := NormalizeConfigLayoutSilent(data, true)
+		if errNormalize != nil {
+			return nil, nil, nil, errNormalize
 		}
-		migrated = new(Config)
-		if err = yaml.Unmarshal(data, migrated); err != nil {
-			return fmt.Errorf("decode migrated config: %w", err)
+		if errValidate := ValidateConfigSave(data, normalized); errValidate != nil {
+			return nil, nil, nil, errValidate
 		}
+		data, commented = normalized, sections
 	}
-	if err = os.WriteFile(configFile, data, 0600); err != nil {
-		return err
+	closed, errDecode := decodeConfigStream(data)
+	if errDecode != nil {
+		return nil, nil, nil, errDecode
 	}
-	if migrated != nil {
-		// Keep runtime-only values intact and publish scope only after the write succeeds.
-		cfg.OAuthOnlyFields = migrated.OAuthOnlyFields
+	if len(closed) != len(docs) {
+		return nil, nil, nil, fmt.Errorf("save changed the number of config documents")
 	}
-	return nil
+	migrated = new(Config)
+	if err = closed[0].Decode(migrated); err != nil {
+		return nil, nil, nil, fmt.Errorf("decode saved config: %w", err)
+	}
+	if !migrating {
+		migrated = nil
+	}
+	return data, migrated, commented, nil
 }
 
 // SaveConfigPreserveCommentsUpdateNestedScalar updates a nested scalar key path like ["a","b"]
 // while preserving comments and positions.
 func SaveConfigPreserveCommentsUpdateNestedScalar(configFile string, path []string, value string) error {
-	data, err := os.ReadFile(configFile)
-	if err != nil {
-		return err
+	if len(path) == 0 {
+		return fmt.Errorf("config scalar path must not be empty")
 	}
-	var root yaml.Node
-	if err = yaml.Unmarshal(data, &root); err != nil {
-		return err
-	}
-	if root.Kind != yaml.DocumentNode || len(root.Content) == 0 {
-		return fmt.Errorf("invalid yaml document structure")
-	}
-	// Resolve aliases and merge keys before updating a path. Otherwise replacing
-	// an alias with a mapping drops inherited siblings or mutates a shared anchor.
-	var decoded map[string]any
-	if err = root.Decode(&decoded); err != nil {
-		return err
-	}
-	root.Content[0] = expandConfigAliases(root.Content[0])
-	node := root.Content[0]
-	// descend mapping nodes following path
-	for i, key := range path {
-		if i == len(path)-1 {
-			// set final scalar
-			v := getOrCreateMapValue(node, key)
-			v.Kind = yaml.ScalarNode
-			v.Tag = "!!str"
-			v.Value = value
-		} else {
-			next := getOrCreateMapValue(node, key)
-			if next.Kind != yaml.MappingNode {
-				next.Kind = yaml.MappingNode
-				next.Tag = "!!map"
-			}
-			node = next
+	return withConfigFile(configFile, configWrite, func(file *lockedConfigFile) error {
+		data := file.snapshot.data
+		docs, errDecode := decodeConfigStream(data)
+		if errDecode != nil {
+			return errDecode
 		}
-	}
-	f, err := os.Create(configFile)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err = enc.Encode(&root); err != nil {
-		_ = enc.Close()
-		return err
-	}
-	if err = enc.Close(); err != nil {
-		return err
-	}
-	data = NormalizeCommentIndentation(buf.Bytes())
-	_, err = f.Write(data)
-	return err
+		if len(docs) == 0 || docs[0].Content[0].Kind != yaml.MappingNode {
+			return fmt.Errorf("expected root mapping node")
+		}
+		setConfigScalar(docs[0].Content[0], path, value)
+		updated, errEncode := encodeConfigDocument(docs[0], data, docs)
+		if errEncode != nil {
+			return errEncode
+		}
+		closed, errParse := decodeConfigStream(updated)
+		if errParse != nil {
+			return errParse
+		}
+		if len(closed) != len(docs) {
+			return fmt.Errorf("save changed the number of config documents")
+		}
+		_, errWrite := file.replace(updated)
+		return errWrite
+	})
 }
 
 // NormalizeCommentIndentation removes indentation from standalone YAML comment lines to keep them left aligned.
@@ -365,8 +384,122 @@ func appendPath(path []string, key string) []string {
 // isKnownDefaultValue returns true if the given node at the specified path
 // represents a known default value that should not be written to the config file.
 // This prevents non-zero defaults from polluting the config.
+//
+// Credential connection-pool blocks (enabled, idle-conn-timeout,
+// max-idle-conns-per-host) are deliberately absent from the pointer-backed
+// zero-value whitelist below. The pruning here only applies to keys that are new
+// to the destination document: a block already present on disk is merged into its
+// existing node and survives. So an empty block (connection-pool: {} is the opt-in
+// for the default pool), an explicit enabled: false, and an explicit
+// max-idle-conns-per-host: 0 all persist when the operator wrote them by hand or
+// through the v8 management API, which writes the YAML tree directly. The
+// remaining gap is a block that only exists in an in-memory Config, for example one
+// an SDK embedder adds through sdk/config.SaveConfigPreserveComments to a file that
+// never carried it: pruning drops those zero-valued sub-keys. No management
+// endpoint mutates ProxyConnectionPool, so that path is reachable only from code.
+func isSensitiveWordsReplaceEntryPath(path []string) bool {
+	for i, part := range path {
+		if part == "sensitive-words-replace" && i < len(path)-1 {
+			return true
+		}
+	}
+	return false
+}
+
+func isSensitivePatternsReplaceEntryPath(path []string) bool {
+	for i, part := range path {
+		if part == "sensitive-patterns-replace" && i < len(path)-1 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonEmptySensitiveWordsReplace(node *yaml.Node) bool {
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			k := node.Content[i]
+			v := node.Content[i+1]
+			if k != nil && k.Value == "sensitive-words-replace" && v != nil && v.Kind == yaml.MappingNode && len(v.Content) > 0 {
+				return true
+			}
+			if k != nil && k.Value == "sensitive-patterns-replace" && v != nil && v.Kind == yaml.SequenceNode && len(v.Content) > 0 {
+				return true
+			}
+			if hasNonEmptySensitiveWordsReplace(v) {
+				return true
+			}
+		}
+	case yaml.SequenceNode:
+		for _, child := range node.Content {
+			if hasNonEmptySensitiveWordsReplace(child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isPayloadReplacementsPath identifies replacement operands in the flattened save tree.
+// Empty strings in this subtree mean deletion, not an omitted default.
+func isPayloadReplacementsPath(path []string) bool {
+	return len(path) >= 3 && path[0] == "payload" && path[1] == "replace" && path[2] == "replacements"
+}
+
+// isPreservedPointerBoolPath reports whether path targets a pointer-backed *bool
+// field whose explicit false value must survive zero-value pruning on save.
+func isPreservedPointerBoolPath(path []string) bool {
+	if len(path) == 0 {
+		return false
+	}
+	switch path[len(path)-1] {
+	case "cache-user-id", "disable-cooling", "oauth-include-create-api-key":
+		return true
+	case "openapi":
+		switch len(path) {
+		case 2:
+			return path[0] == "vertex-api-key"
+		case 3:
+			return (path[0] == "vertex-api-key" && path[1] == "models") ||
+				path[0] == "oauth-model-alias" ||
+				path[0] == "oauth-settings"
+		default:
+			return false
+		}
+	case "interactions":
+		return len(path) == 2 && path[0] == "vertex-api-key"
+	case "disable-codex-cloaking":
+		// Only codex-api-key[].disable-codex-cloaking is pointer-backed (*bool);
+		// global codex.disable-codex-cloaking is a plain bool whose false is the default.
+		return len(path) == 2 && path[0] == "codex-api-key"
+	case "disable-image-generation":
+		// Only codex-api-key[].disable-image-generation is pointer-backed (*DisableImageGenerationMode);
+		// global disable-image-generation is a value field whose false is the default.
+		return len(path) == 2 && path[0] == "codex-api-key"
+	case "caller-system-as-reminder":
+		// Only claude-api-key[].cloak.caller-system-as-reminder is pointer-backed (*bool);
+		// global claude.cloak.caller-system-as-reminder is a plain bool whose false is the default.
+		return len(path) == 3 && path[0] == "claude-api-key" && path[1] == "cloak"
+	default:
+		return false
+	}
+}
+
 func isKnownDefaultValue(path []string, node *yaml.Node) bool {
-	if isPluginConfigsSubtreePath(path) {
+	if isPluginConfigsSubtreePath(path) || isSensitiveWordsReplaceEntryPath(path) || isSensitivePatternsReplaceEntryPath(path) || isPayloadReplacementsPath(path) {
+		return false
+	}
+	if len(path) > 0 && path[len(path)-1] == "sensitive-words-replace" && node != nil && node.Kind == yaml.MappingNode && len(node.Content) > 0 {
+		return false
+	}
+	if len(path) > 0 && path[len(path)-1] == "sensitive-patterns-replace" && node != nil && node.Kind == yaml.SequenceNode && len(node.Content) > 0 {
+		return false
+	}
+	if hasNonEmptySensitiveWordsReplace(node) {
 		return false
 	}
 	if len(path) == 1 && path[0] == "plugins" && node != nil && node.Kind == yaml.MappingNode {
@@ -384,9 +517,36 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 		return false
 	}
 
-	// Pointer-backed booleans (such as cache-user-id and disable-cooling): explicit false is meaningful and must be preserved.
-	if len(path) > 0 && (path[len(path)-1] == "cache-user-id" || path[len(path)-1] == "disable-cooling") && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!bool" {
+	// session-date-pin-days is pointer-backed: only an explicit zero is
+	// preserved; the default value must not pollute saves.
+	if len(path) > 0 && path[len(path)-1] == "session-date-pin-days" && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!int" && node.Value == "0" {
 		return false
+	}
+
+	// Pointer-backed booleans (such as cache-user-id, disable-cooling,
+	// oauth-include-create-api-key, openapi, interactions, and
+	// codex-api-key[].disable-codex-cloaking): explicit values are meaningful
+	// and must be preserved.
+	if isPreservedPointerBoolPath(path) && node != nil && node.Kind == yaml.ScalarNode && node.Tag == "!!bool" {
+		return false
+	}
+
+	// A parent mapping carrying an explicit pointer-backed scalar override must
+	// survive the zero-value check below, or the new key is never written.
+	if node != nil && node.Kind == yaml.MappingNode {
+		if pinIdx := findMapKeyIndex(node, "session-date-pin-days"); pinIdx >= 0 {
+			return false
+		}
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			keyNode := node.Content[i]
+			valNode := node.Content[i+1]
+			if keyNode == nil || valNode == nil {
+				continue
+			}
+			if valNode.Kind == yaml.ScalarNode && valNode.Tag == "!!bool" && isPreservedPointerBoolPath(appendPath(path, keyNode.Value)) {
+				return false
+			}
+		}
 	}
 
 	// First check if it's a zero value
@@ -420,6 +580,8 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 		switch fullPath {
 		case "error-logs-max-files":
 			return node.Value == "10"
+		case "claude.session-date-pin-days":
+			return node.Value == strconv.Itoa(DefaultClaudeSessionDatePinDays)
 		}
 	}
 
@@ -429,7 +591,10 @@ func isKnownDefaultValue(path []string, node *yaml.Node) bool {
 // pruneKnownDefaultsInNewNode removes default-valued descendants from a new node
 // before it is appended into the destination YAML tree.
 func pruneKnownDefaultsInNewNode(path []string, node *yaml.Node) {
-	if node == nil || isPluginConfigsSubtreePath(path) {
+	if node == nil || isPluginConfigsSubtreePath(path) || isSensitiveWordsReplaceEntryPath(path) || isSensitivePatternsReplaceEntryPath(path) || isPayloadReplacementsPath(path) {
+		return
+	}
+	if len(path) > 0 && (path[len(path)-1] == "sensitive-words-replace" || path[len(path)-1] == "sensitive-patterns-replace") {
 		return
 	}
 
@@ -779,6 +944,9 @@ func pruneMappingToGeneratedKeys(dstRoot, srcRoot *yaml.Node, keyPath ...string)
 		return
 	}
 	if srcVal.Kind != yaml.MappingNode {
+		if srcVal.Kind == yaml.SequenceNode && dstVal != nil && dstVal.Kind == yaml.SequenceNode {
+			return
+		}
 		dstRoot.Content[dstIdx+1] = deepCopyNode(srcVal)
 		return
 	}
@@ -824,12 +992,21 @@ func pruneMissingMapKeys(dstMap, srcMap *yaml.Node) {
 // This is strictly scoped to credential-nested mappings such as "cloak" and "headers" under
 // known credential sequence paths to prevent stale deleted keys from persisting while leaving
 // all other mappings and root sections unaffected.
+//
+// Credential connection-pool blocks stay out of this list on purpose. Pruning only runs while
+// merging a document from an in-memory Config, and a removed pool sub-key can mean either
+// "delete it" or "inherit the group value" depending on the caller; guessing wrong would silently
+// change pooling for a credential. Hand-edited files and v8 management saves therefore keep a
+// sub-key until the whole block is removed.
 func shouldPruneNestedMappingKeys(path []string) bool {
 	if len(path) < 2 {
 		return false
 	}
 	parent := path[len(path)-2]
 	last := path[len(path)-1]
+	if last == "sensitive-words-replace" && (parent == "antigravity" || parent == "devin" || parent == "cloak") {
+		return true
+	}
 	switch parent {
 	case "claude-api-key":
 		return last == "cloak" || last == "headers"
@@ -840,18 +1017,30 @@ func shouldPruneNestedMappingKeys(path []string) bool {
 	}
 }
 
-// normalizeCollectionNodeStyles forces YAML collections to use block notation, keeping
+// NormalizeCollectionNodeStyles forces YAML collections to use block notation, keeping
 // lists and maps readable. Empty sequences retain flow style ([]) so empty list markers
-// remain compact.
-func normalizeCollectionNodeStyles(node *yaml.Node) {
+// remain compact. It also clears double quotes from string mapping keys so JSON-derived
+// keys render as standard unquoted YAML keys.
+func NormalizeCollectionNodeStyles(node *yaml.Node) {
 	if node == nil {
 		return
 	}
 	switch node.Kind {
+	case yaml.DocumentNode:
+		for i := range node.Content {
+			NormalizeCollectionNodeStyles(node.Content[i])
+		}
 	case yaml.MappingNode:
 		node.Style = 0
-		for i := range node.Content {
-			normalizeCollectionNodeStyles(node.Content[i])
+		for i := 0; i < len(node.Content); i += 2 {
+			key := node.Content[i]
+			if key != nil && key.Kind == yaml.ScalarNode && key.Tag == "!!str" && key.Style == yaml.DoubleQuotedStyle {
+				key.Style = 0
+			}
+			NormalizeCollectionNodeStyles(key)
+			if i+1 < len(node.Content) {
+				NormalizeCollectionNodeStyles(node.Content[i+1])
+			}
 		}
 	case yaml.SequenceNode:
 		if len(node.Content) == 0 {
@@ -860,7 +1049,7 @@ func normalizeCollectionNodeStyles(node *yaml.Node) {
 			node.Style = 0
 		}
 		for i := range node.Content {
-			normalizeCollectionNodeStyles(node.Content[i])
+			NormalizeCollectionNodeStyles(node.Content[i])
 		}
 	default:
 		// Scalars keep their existing style to preserve quoting

@@ -1,8 +1,12 @@
 package helps
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
@@ -10,6 +14,118 @@ import (
 
 // ApplyPatchUpstreamErrorMessage deliberately excludes upstream JSON and patch text.
 const ApplyPatchUpstreamErrorMessage = "Invalid apply_patch tool arguments received from upstream."
+
+// OpenAICompatApplyPatch handles only the winning custom apply_patch declaration.
+// Never retain argument text or include arbitrary decoder errors in diagnostics.
+type OpenAICompatApplyPatch struct {
+	Diagnostic string
+}
+
+func (p *OpenAICompatApplyPatch) CanBeBarePrefix(raw string) bool {
+	// Only inspect the marker here. Recovery validates UTF-8 on the complete patch.
+	return canBeBareApplyPatchPrefix(raw)
+}
+
+func (p *OpenAICompatApplyPatch) RecoverBare(raw string) (string, bool) {
+	return recoverBareApplyPatch(raw)
+}
+
+func (p *OpenAICompatApplyPatch) Reject(err error, arguments string) {
+	reason := applyPatchReasonCode(err.Error())
+	if reason == "other" && strings.HasPrefix(err.Error(), "decode apply_patch ") {
+		reason = "invalid JSON arguments"
+	}
+	p.Diagnostic = fmt.Sprintf("%s reason=%q", ApplyPatchUpstreamErrorMessage, reason)
+	// An early EOF may leave no arguments attributable to a specific tool.
+	if arguments == "" && reason == "upstream apply_patch stream ended before protocol completion" {
+		return
+	}
+	shape := applyPatchShape(strings.TrimLeft(arguments, " \t\r\n"), len(arguments))
+	p.Diagnostic += fmt.Sprintf(" bytes=%d shape=%s", len(arguments), shape)
+}
+
+// TranslatedClaudeErrorPayload returns the raw JSON payload when a non-streaming
+// translation to Claude format produced a terminal error object instead of a message.
+func TranslatedClaudeErrorPayload(responseFormat sdktranslator.Format, out []byte) (string, bool) {
+	if responseFormat != sdktranslator.FormatClaude || len(out) == 0 {
+		return "", false
+	}
+	if ojson.GetBytesNoCopy(out, "type").String() != "error" {
+		return "", false
+	}
+	return string(out), true
+}
+
+// TranslatedClaudeStreamErrorPayload returns the raw JSON data payload when a translated
+// Claude SSE chunk contains an error event.
+func TranslatedClaudeStreamErrorPayload(responseFormat sdktranslator.Format, lines [][]byte) (string, bool) {
+	if responseFormat != sdktranslator.FormatClaude {
+		return "", false
+	}
+	for _, chunk := range lines {
+		for _, line := range bytes.Split(chunk, []byte("\n")) {
+			payload := JSONPayload(line)
+			if len(payload) == 0 {
+				continue
+			}
+			if ojson.GetBytesNoCopy(payload, "type").String() == "error" {
+				return string(payload), true
+			}
+		}
+	}
+	return "", false
+}
+
+// CaptureTranslatedClaudeStreamError retains the first SSE error event payload
+// so failure usage and terminal StreamChunk.Err can be emitted after any trailing usage chunk.
+func CaptureTranslatedClaudeStreamError(responseFormat sdktranslator.Format, lines [][]byte, retainedErr *error, buildErr func(string) error) {
+	if retainedErr == nil || *retainedErr != nil {
+		return
+	}
+	errPayload, okErr := TranslatedClaudeStreamErrorPayload(responseFormat, lines)
+	if !okErr {
+		return
+	}
+	if buildErr != nil {
+		*retainedErr = buildErr(errPayload)
+	}
+}
+
+// PublishTranslatedClaudeStreamFailure publishes failure usage with buffered stream usage
+// when a translated Claude stream retained an SSE error event.
+func PublishTranslatedClaudeStreamFailure(ctx context.Context, retainedErr error, reporter *UsageReporter, streamUsage *StreamUsageBuffer) bool {
+	if retainedErr == nil {
+		return false
+	}
+	if streamUsage != nil && streamUsage.PublishFailure(ctx, reporter, retainedErr) {
+		return true
+	}
+	if reporter != nil {
+		reporter.PublishFailure(ctx, retainedErr)
+	}
+	return true
+}
+
+// StopTranslatedClaudeStream publishes failure usage and propagates a terminal StreamChunk.Err
+// once after a translated Claude stream emitted an SSE error event.
+func StopTranslatedClaudeStream(ctx context.Context, retainedErr *error, reporter *UsageReporter, streamUsage *StreamUsageBuffer, out chan<- cliproxyexecutor.StreamChunk) bool {
+	if retainedErr == nil || *retainedErr == nil {
+		return false
+	}
+	err := *retainedErr
+	*retainedErr = nil
+	PublishTranslatedClaudeStreamFailure(ctx, err, reporter, streamUsage)
+	select {
+	case out <- cliproxyexecutor.StreamChunk{Err: err}:
+		return true
+	default:
+	}
+	select {
+	case out <- cliproxyexecutor.StreamChunk{Err: err}:
+	case <-ctx.Done():
+	}
+	return true
+}
 
 // ApplyPatchTranslationError consumes only the optional translator error state.
 func ApplyPatchTranslationError(param any) error {

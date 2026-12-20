@@ -265,11 +265,18 @@ func (h *Host) closeHostHTTPCallbackInstance(pluginID string, instance *hostCall
 	if h == nil {
 		return
 	}
+	h.streams.closeInstance(pluginID, instance)
 	if h.httpOperations != nil {
 		h.httpOperations.closeInstance(pluginID, instance)
 	}
 	if h.httpStreams != nil {
 		h.httpStreams.closeInstance(pluginID, instance)
+	}
+	if h.modelStreams != nil {
+		h.modelStreams.closeInstance(pluginID, instance)
+	}
+	if h.callbackContexts != nil {
+		h.callbackContexts.closeInstance(pluginID, instance)
 	}
 }
 
@@ -283,6 +290,12 @@ func (h *Host) closeHostHTTPPluginResources(pluginID string, instance *hostCallb
 	}
 	if h.httpStreams != nil {
 		h.httpStreams.closePlugin(pluginID)
+	}
+	if h.modelStreams != nil {
+		h.modelStreams.closePlugin(pluginID)
+	}
+	if h.callbackContexts != nil {
+		h.callbackContexts.closePlugin(pluginID)
 	}
 }
 

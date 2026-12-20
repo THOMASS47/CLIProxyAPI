@@ -1,10 +1,10 @@
 package auth
 
 import (
-	"encoding/json"
 	"maps"
 	"strings"
 
+	"github.com/MoeForge/moego/json"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -155,7 +155,7 @@ func homeAPIKeyModelOptions(auth *Auth, model, routeModel string) (internalconfi
 		return empty, true
 	}
 	baseModel := strings.TrimSpace(thinking.ParseSuffix(requested).ModelName)
-	_, routeCandidates := modelAliasLookupCandidates(rewriteModelForAuth(strings.TrimSpace(routeModel), auth))
+	_, routeCandidates := modelAliasLookupCandidates(RewriteModelForAuth(strings.TrimSpace(routeModel), auth))
 	for _, route := range routeCandidates {
 		for _, candidate := range []string{requested, baseModel} {
 			for _, configured := range models {
@@ -263,17 +263,8 @@ func lookupCodexOAuthModelCapability(auth *Auth, upstreamModel string) (*registr
 	if auth == nil || auth.AuthKind() != AuthKindOAuth || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 		return nil, false
 	}
-	var models []*registry.ModelInfo
-	switch strings.ToLower(strings.TrimSpace(auth.Attributes["plan_type"])) {
-	case "plus":
-		models = registry.GetCodexPlusModels()
-	case "team", "business", "go":
-		models = registry.GetCodexTeamModels()
-	case "free":
-		models = registry.GetCodexFreeModels()
-	default:
-		models = registry.GetCodexProModels()
-	}
+	models := CodexModelsForPlan(auth.Attributes["plan_type"],
+		registry.GetCodexProModels, registry.GetCodexPlusModels, registry.GetCodexTeamModels, registry.GetCodexFreeModels)
 	selected := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(upstreamModel)).ModelName)
 	for _, model := range models {
 		if model != nil && strings.EqualFold(model.ID, selected) {
@@ -335,7 +326,7 @@ func lookupAPIKeyModelCapability(routing *apiKeyModelRoutingSnapshot, auth *Auth
 	if len(byRoute) == 0 {
 		return nil, false
 	}
-	requestedModel := rewriteModelForAuth(strings.TrimSpace(routeModel), auth)
+	requestedModel := RewriteModelForAuth(strings.TrimSpace(routeModel), auth)
 	_, candidates := modelAliasLookupCandidates(requestedModel)
 	routes := make([]apiKeyModelCapabilityRoute, 0)
 	for _, candidate := range candidates {
@@ -398,7 +389,19 @@ func compileAPIKeyModelCapabilitiesForAuth(cfg *internalconfig.Config, auth *Aut
 		}
 	case "vertex":
 		if entry := resolveVertexAPIKeyConfig(cfg, auth); entry != nil {
-			compileConfiguredModelCapabilities(out, entry.Models, "gemini")
+			for _, configured := range entry.Models {
+				support := configured.Thinking
+				openAPI := isVertexOpenAPIConfigModel(configured.Name)
+				if configured.OpenAPI != nil {
+					openAPI = *configured.OpenAPI
+				} else if entry.OpenAPI != nil {
+					openAPI = *entry.OpenAPI
+				}
+				if support == nil && openAPI && modelconfig.ResolveModelInfo(configured.Name, "gemini", nil).Thinking == nil {
+					support = &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}}
+				}
+				addConfiguredModelCapability(out, configured.Name, configured.Alias, "gemini", support, false)
+			}
 		}
 	case "meta":
 		if entry := resolveMetaAPIKeyConfig(cfg, auth); entry != nil {
@@ -484,4 +487,20 @@ func addConfiguredModelCapability(out map[string][]apiKeyModelCapabilityRoute, n
 		}
 	}
 	return modelInfo
+}
+
+// isVertexOpenAPIConfigModel recognizes partner models without depending on executors.
+func isVertexOpenAPIConfigModel(model string) bool {
+	base := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
+	if strings.HasPrefix(strings.ToLower(base), "publishers/") {
+		publisher, tail, ok := strings.Cut(base[len("publishers/"):], "/")
+		if !ok || !strings.HasPrefix(strings.ToLower(tail), "models/") {
+			return false
+		}
+		base = strings.TrimSpace(publisher) + "/" + strings.TrimSpace(tail[len("models/"):])
+	}
+	publisher, name, ok := strings.Cut(base, "/")
+	publisher, name = strings.TrimSpace(publisher), strings.TrimSpace(name)
+	return ok && publisher != "" && name != "" && !strings.Contains(name, "/") &&
+		!strings.EqualFold(publisher, "google") && !strings.EqualFold(publisher, "models") && !strings.EqualFold(publisher, "publishers")
 }
