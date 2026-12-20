@@ -74,6 +74,7 @@ func (s *Server) setupRoutes() {
 			c.Set(handlers.ModelDetailIDContextKey, strings.TrimPrefix(c.Param("model"), "/"))
 			s.unifiedModelsHandler(openaiHandlers, claudeCodeHandlers)(c)
 		})
+		v1.GET("/usage/quota", s.t3CodeUsageQuotaHandler)
 		v1.POST("/decisions", openaiHandlers.Decisions)
 		v1.POST("/files", openaiResponsesHandlers.UploadVideo)
 		v1.DELETE("/files/:file_id", openaiResponsesHandlers.DeleteVideo)

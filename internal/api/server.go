@@ -112,7 +112,12 @@ type Server struct {
 
 	localPassword string
 
-	keepAliveEnabled   bool
+	keepAliveEnabled bool
+
+	codexQuotaProbeMu    sync.Mutex
+	codexQuotaProbeAt    map[string]time.Time
+	codexQuotaProbeURL   string
+	codexQuotaHTTPClient *http.Client
 	keepAliveTimeout   time.Duration
 	keepAliveOnTimeout func()
 	keepAliveHeartbeat chan struct{}
