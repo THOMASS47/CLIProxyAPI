@@ -2775,6 +2775,9 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 			}
 			continue
 		}
+		if !codexUsageCeilingAllowsAuth(candidate, opts) {
+			continue
+		}
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
 			continue
 		}
@@ -3142,6 +3145,9 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	if errKeepalive := m.rejectUnboundAntigravityKeepalive([]string{provider}, opts); errKeepalive != nil {
 		return nil, nil, errKeepalive
 	}
+	if codexUsageCeilingsFromOptions(opts).configured() {
+		return m.pickNextLegacy(ctx, provider, model, opts, tried)
+	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 	setAntigravityKeepaliveMetadata(&opts, !isCountTokensOperationMetadata(opts.Metadata) && cliproxysession.IsAntigravityPromptCacheKeepalivePayload(opts.OriginalRequest) && hasAntigravityProvider([]string{provider}))
@@ -3328,6 +3334,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 			continue
 		}
 		if !trackPinnedAccounting && pinnedAuthID != "" && candidate.ID != pinnedAuthID {
+			continue
+		}
+		if !codexUsageCeilingAllowsAuth(candidate, opts) {
 			continue
 		}
 		providerKey := canonicalSchedulingProvider(executorKeyFromAuth(candidate))
@@ -3563,6 +3572,9 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	}
 	if errKeepalive := m.rejectUnboundAntigravityKeepalive(providers, opts); errKeepalive != nil {
 		return nil, nil, "", errKeepalive
+	}
+	if codexUsageCeilingsFromOptions(opts).configured() {
+		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 	}
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = "mixed"
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
